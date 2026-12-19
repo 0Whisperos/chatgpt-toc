@@ -4,66 +4,119 @@ export function emptyIndex(conversationId: string): ConversationIndex {
   return { conversationId, branchId: null, completeness: 'partial', messages: [], timeline: [] };
 }
 
+// Published message arrays are immutable. A viewport refresh can reuse the
+// lookup without holding on to old conversations or their DOM nodes.
+const positions = new WeakMap<MessageRef[], Map<string, number>>();
+
+function positionsOf(messages: MessageRef[]): Map<string, number> {
+  let lookup = positions.get(messages);
+  if (!lookup) {
+    lookup = new Map();
+    for (let i = 0; i < messages.length; i++) lookup.set(messages[i].id, i);
+    positions.set(messages, lookup);
+  }
+  return lookup;
+}
+
+function plainMessage(item: MessageRef, order: number): MessageRef {
+  // Incoming DomMessage objects also contain element and turn references.
+  return { id: item.id, text: item.text, order, source: item.source };
+}
+
+const attachment = '（附件消息）';
+
+function initialMessages(incoming: MessageRef[]): MessageRef[] {
+  const messages: MessageRef[] = [];
+  const lookup = new Map<string, number>();
+  for (const item of incoming) {
+    const existing = lookup.get(item.id);
+    if (existing !== undefined) {
+      if (item.text !== attachment) messages[existing].text = item.text;
+      continue;
+    }
+    lookup.set(item.id, messages.length);
+    messages.push(plainMessage(item, messages.length));
+  }
+  positions.set(messages, lookup);
+  return messages;
+}
+
 /** Merge one rendered window without removing messages unmounted by virtualization. */
 export function mergeDom(index: ConversationIndex, incoming: MessageRef[], direction: 'up' | 'down' = 'down'): ConversationIndex {
   if (!incoming.length) return index;
-  let messages = index.messages.map(m => ({ ...m }));
-  let completeness = index.completeness;
-  let branchChanged = false;
-  const known = new Map(messages.map((m, i) => [m.id, i]));
-  const overlap = incoming.some(m => known.has(m.id));
+  if (!index.messages.length) return { ...index, messages: initialMessages(incoming) };
+  const known = positionsOf(index.messages);
+  let keep = index.messages.length;
 
   // An edited branch has a known prefix followed by replacement user IDs. Drop
   // the old suffix rather than presenting siblings as a single conversation.
-  if (completeness === 'complete' || index.branchId !== null) {
+  if (index.completeness === 'complete' || index.branchId !== null) {
     let previous = -1;
     for (const item of incoming) {
       const position = known.get(item.id);
       if (position != null) {
         previous = position;
-      } else if (previous >= 0 && previous < messages.length - 1) {
-        messages = messages.slice(0, previous + 1);
-        completeness = 'partial';
-        branchChanged = true;
+      } else if (previous >= 0 && previous < keep - 1) {
+        keep = previous + 1;
         break;
       }
     }
-    if (!overlap && incoming.length && messages.length) {
-      // With no surviving anchor we cannot prove this is still the same branch.
-      messages = [];
-      completeness = 'partial';
-      branchChanged = true;
-    }
+    // With no surviving anchor we cannot prove this is still the same branch.
+    if (previous < 0) keep = 0;
   }
 
-  for (let i = 0; i < incoming.length; i++) {
-    const item = incoming[i];
-    const existing = messages.findIndex(m => m.id === item.id);
-    if (existing >= 0) {
-      // Prefer DOM for edits, while keeping richer attachment descriptions.
-      const text = item.text === '（附件消息）' ? messages[existing].text : item.text;
-      messages[existing] = { ...messages[existing], text };
-      continue;
-    }
-    let before = -1;
-    for (let j = i + 1; j < incoming.length; j++) {
-      before = messages.findIndex(m => m.id === incoming[j].id);
-      if (before >= 0) break;
-    }
-    if (before >= 0) messages.splice(before, 0, { ...item });
-    else {
-      const previous = i > 0 ? messages.findIndex(m => m.id === incoming[i - 1].id) : -1;
-      if (previous >= 0) messages.splice(previous + 1, 0, { ...item });
-      else if (direction === 'up') messages.unshift({ ...item });
-      else messages.push({ ...item });
+  // Batch each run of new IDs before its next known anchor. A trailing run
+  // follows the previous anchor, even if later messages are unmounted.
+  const changes = new Map<string, MessageRef>();
+  const insertions = new Map<number, MessageRef[]>();
+  let pending: MessageRef[] = [];
+  let after = direction === 'up' ? 0 : keep;
+  const flush = (at: number) => {
+    if (!pending.length) return;
+    const queued = insertions.get(at);
+    if (queued) {
+      for (const item of pending) queued.push(item);
+    } else insertions.set(at, pending);
+    pending = [];
+  };
+  for (const item of incoming) {
+    const position = known.get(item.id);
+    const updated = changes.get(item.id);
+    if (position !== undefined && position < keep) {
+      flush(position);
+      after = position + 1;
+      const old = updated ?? index.messages[position];
+      if (item.text !== attachment && item.text !== old.text) {
+        changes.set(item.id, { ...old, text: item.text });
+      }
+    } else if (updated) {
+      if (item.text !== attachment) updated.text = item.text;
+    } else {
+      const added = plainMessage(item, -1);
+      changes.set(item.id, added);
+      pending.push(added);
     }
   }
-  const ids = new Set(messages.map(m => m.id));
-  return { ...index, completeness,
-    branchId: branchChanged ? null : index.branchId,
-    timeline: index.timeline.filter(t => t.userId === null || ids.has(t.userId)),
-    messages: messages.map((m, order) => ({ ...m, order })),
-  };
+  if (!changes.size) return index;
+  flush(after);
+  const messages: MessageRef[] = [];
+  for (let i = 0; i <= keep; i++) {
+    const added = insertions.get(i);
+    if (added) {
+      for (const item of added) {
+        item.order = messages.length;
+        messages.push(item);
+      }
+    }
+    if (i === keep) break;
+    const old = index.messages[i];
+    const item = changes.get(old.id) ?? old;
+    messages.push(item.order === messages.length ? item : plainMessage(item, messages.length));
+  }
+  if (keep === index.messages.length) return { ...index, messages };
+  const ids = positionsOf(messages);
+  const timeline = index.timeline.filter(t => t.userId === null || ids.has(t.userId));
+  return { ...index, messages, timeline, completeness: 'partial', branchId: null };
 }
 
 export function windowRange(count: number, scrollTop: number, height: number, rowHeight = 38): [number, number] {

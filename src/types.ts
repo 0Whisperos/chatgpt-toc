@@ -25,6 +25,11 @@ export interface DomMessage extends MessageRef {
 
 export const SNAPSHOT_EVENT = 'chatgpt-toc:snapshot:v1';
 export const READY_EVENT = 'chatgpt-toc:ready:v1';
+export const LOAD_EVENT = 'chatgpt-toc:load:v1';
+export const LOADED_EVENT = 'chatgpt-toc:loaded:v1';
+export const CANCEL_LOAD_EVENT = 'chatgpt-toc:cancel-load:v1';
+export const OFFSET_EVENT = 'chatgpt-toc:offset:v1';
+export const OFFSET_RESULT_EVENT = 'chatgpt-toc:offset-result:v1';
 export const MAX_BRIDGE_SIZE = 8_000_000;
 
 export function conversationId(pathname: string): string | null {

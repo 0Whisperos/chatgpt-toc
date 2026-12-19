@@ -13,6 +13,7 @@ export function conversation(id, count) {
 }
 
 export function prompt(i) {
+  if (i === 12 || i === 13) return '继续讲解';
   if (i === 3 || i === 4) return '重复的问题：为什么标准化之后权重会变化？';
   if (i === 8) return '多行提问\n第二行继续讨论梯度下降';
   if (i === 11) return '<img src=x onerror="window.injected=true"> 这段 HTML 应按文本显示';
@@ -42,6 +43,7 @@ let heights = [], offsets = [];
 let currentWindow = '';
 let stuck = false;
 function prompt(i) {
+ if(i===12 || i===13)return '继续讲解';
  if(i===3 || i===4)return '重复的问题：为什么标准化之后权重会变化？';
  if(i===8)return '多行提问\\n第二行继续讨论梯度下降';
  if(i===11)return '<img src=x onerror="window.injected=true"> 这段 HTML 应按文本显示';
@@ -62,6 +64,12 @@ function render(force=false){
   if(i===0 && proof)turn.dataset.conversationStart='true';
   const user=document.createElement('div');user.className='user';
   const uid=id+'-u-'+i;
+  if(query.has('layout')){
+    const keys=heights.map((_,n)=>id+'-u-'+n);
+    user.__reactFiber$fixture={memoizedState:{memoizedState:{current:{
+      turnKeys:keys, turnIndexByKey:new Map(keys.map((key,n)=>[key,n])), topOffsetsPx:offsets.slice(0,-1)
+    }}}};
+  }
   const bubble=document.createElement('div');bubble.className='bubble';
   if(old){user.dataset.messageAuthorRole='user';user.dataset.messageId=uid}else{user.dataset.chatgptSearchMessageIds=uid;bubble.dataset.userMessageBubble='true'}
   bubble.textContent=prompt(i);user.append(bubble);
@@ -74,7 +82,7 @@ function render(force=false){
  const after=document.createElement('div');after.style.height=(offsets.at(-1)-offsets[end])+'px';nodes.push(after);content.replaceChildren(...nodes);
 }
 function load(){
- const path='/backend-api/conversation/'+id+'?count='+count+(noData?'&invalid=1':'');
+ const path=(query.has('paged')?'/backend-api/conversations/':'/backend-api/conversation/')+id+'?count='+count+(noData?'&invalid=1':'');
  if(xhrMode){const xhr=new XMLHttpRequest();xhr.open('GET',path);xhr.responseType='json';xhr.send()}else fetch(path).then(r=>r.json()).catch(()=>{});
 }
 scroller.addEventListener('scroll',()=>render());
@@ -83,6 +91,7 @@ window.fixture={
   get state(){return {id,count,virtual,scrollTop:scroller.scrollTop,scrollHeight:scroller.scrollHeight}},
   scroll(i){scroller.scrollTop=offsets[i];render()},
   scrollAnswer(i){scroller.scrollTop=offsets[i]+140;render()},
+  expandAnswer(i,amount){heights[i]+=amount;for(let n=i+1;n<offsets.length;n++)offsets[n]+=amount;render(true)},
   append(){count++;metrics();render(true);scroller.scrollTop=offsets.at(-1);render()},
   appendAlone(){count++;metrics();render(true);scroller.scrollTop=offsets.at(-1);render();for(const e of content.querySelectorAll('.user'))if(e.getAttribute('data-chatgpt-search-message-ids')!==id+'-u-'+(count-1))e.style.display='none'},
   removeAll(){stuck=true;render(true)},

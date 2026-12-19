@@ -1,6 +1,6 @@
 {
   "name": "chatgpt-toc-navigator",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,6 +8,7 @@
     "test": "vitest run",
     "test:e2e": "node tests/e2e.mjs",
     "test:extension": "node tests/extension-smoke.mjs",
+    "test:native": "node tests/native-navigation.mjs",
     "package": "npm run build && node scripts/package.mjs"
   },
   "devDependencies": {

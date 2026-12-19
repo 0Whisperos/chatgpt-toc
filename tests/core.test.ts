@@ -48,6 +48,16 @@ describe('conversation parser', () => {
   it('does not label explicitly partial data as complete', () => {
     expect(parseConversation({ ...fixture(), has_more: true }, 'abc')?.completeness).toBe('partial');
   });
+  it('requires pagination boundaries before declaring a flat history complete', () => {
+    const page = { conversation_id: 'abc', messages: [message('u1'), message('a1', 'assistant')], page_info: { has_previous_page: false } };
+    const index = parseConversation(page, 'abc')!;
+    expect(index.completeness).toBe('complete');
+    expect(index.timeline.at(-1)).toEqual({ id: 'a1', userId: 'u1' });
+    expect(parseConversation({ ...page, page_info: { has_previous_page: true, start_cursor: 'cursor' } }, 'abc')?.completeness).toBe('partial');
+    expect(parseConversation({ ...page, page_info: { has_previous_page: false, has_next_page: true } }, 'abc')?.completeness).toBe('partial');
+    expect(parseConversation({ ...page, page_info: {} }, 'abc')).toBeNull();
+    expect(parseConversation(page, 'other')).toBeNull();
+  });
   it('uses safe attachment labels, never asset paths', () => {
     const data = fixture();
     Object.assign(data.mapping.u1.message.content, { parts: [{ content_type: 'image_asset_pointer', asset_pointer: 'secret://image' }] });
@@ -67,6 +77,47 @@ describe('conversation parser', () => {
 });
 
 describe('index merging', () => {
+  it('builds a long complete scan in a bounded number of ID reads without keeping DOM nodes', () => {
+    const count = 2000;
+    let reads = 0;
+    const incoming = Array.from({ length: count }, (_, i) => ({
+      get id() {
+        // Fail quickly if a future change reintroduces per-row lookahead.
+        if (++reads > count * 10) throw new Error('Repeatedly scanning the incoming window');
+        return `u${i}`;
+      },
+      text: 'same prompt', source: 'dom' as const, order: 0, element: {}, turn: {},
+    }));
+    const result = mergeDom(emptyIndex('abc'), incoming, 'up');
+    expect(result.messages).toHaveLength(count);
+    expect(result.messages.every((m, i) => m.id === `u${i}` && m.order === i &&
+      !('element' in m) && !('turn' in m))).toBe(true);
+  });
+  it('preserves the richer attachment label and reuses an unchanged index', () => {
+    const parsed = parseConversation(fixture(), 'abc')!;
+    const placeholder = { ...parsed.messages[0], source: 'dom' as const, text: '（附件消息）' };
+    expect(mergeDom(parsed, [placeholder])).toBe(parsed);
+    const edited = mergeDom(parsed, [{ ...placeholder, text: 'edited' }]);
+    expect(edited.messages[0]).toEqual({ ...parsed.messages[0], text: 'edited' });
+    expect(parsed.messages[0].text).toBe('重复提问');
+    expect(edited.messages[1]).toBe(parsed.messages[1]);
+    expect(edited.timeline).toBe(parsed.timeline);
+    expect(mergeDom(edited, [placeholder])).toBe(edited);
+  });
+  it('places new runs around known anchors and strips transient fields from inserted rows', () => {
+    const index = mergeDom(emptyIndex('abc'), dom('u0', 'u3', 'u5', 'u7'));
+    const incoming = dom('u1', 'u2', 'u3', 'u4', 'u5', 'u6').map(m => ({ ...m, element: {}, turn: {} }));
+    const merged = mergeDom(index, incoming);
+    expect(merged.messages).toEqual(dom('u0', 'u1', 'u2', 'u3', 'u4', 'u5', 'u6', 'u7'));
+    expect(index.messages).toEqual(dom('u0', 'u3', 'u5', 'u7'));
+    expect(mergeDom(merged, incoming)).toBe(merged);
+  });
+  it('deduplicates by ID and preserves order in disjoint windows in either direction', () => {
+    const index = mergeDom(emptyIndex('abc'), dom('u2', 'u2', 'u3'));
+    const earlier = mergeDom(index, dom('u0', 'u1', 'u1'), 'up');
+    const later = mergeDom(earlier, dom('u4', 'u5', 'u5'), 'down');
+    expect(later.messages).toEqual(dom('u0', 'u1', 'u2', 'u3', 'u4', 'u5'));
+  });
   it('keeps unmounted messages, inserts overlapping windows in order', () => {
     let index = mergeDom(emptyIndex('abc'), dom('u3', 'u4'));
     index = mergeDom(index, dom('u1', 'u2', 'u3'), 'up');
@@ -90,6 +141,8 @@ describe('index merging', () => {
     const changed = mergeDom(unchanged, dom('u1', 'replacement'));
     expect(changed.messages.map(m => m.id)).toEqual(['u1', 'replacement']);
     expect(changed.branchId).toBeNull();
+    expect(changed.timeline.map(t => t.id)).toEqual(['u1', 'a1']);
+    expect(unchanged.timeline.map(t => t.id)).toEqual(['u1', 'a1', 'u-new', 'a-new']);
   });
   it('appends new messages without changing order or duplicates', () => {
     const index = { ...emptyIndex('abc'), messages: dom('u1', 'u2'), completeness: 'complete' as const };

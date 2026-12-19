@@ -131,6 +131,44 @@ try {
     await textIncludes(status, '完整加载');
     assert.match(await host.locator('header').textContent(), /4 次/);
   });
+  await test('跳转后新提问将正文带到底部，上一跳不再拉回旧位置', async () => {
+    await go('/c/test-new-bottom?count=70');
+    await textIncludes(status, '当前分支目录已完整加载');
+    await jump('test-new-bottom-u-20');
+    await page.evaluate(() => {
+      const scroller = document.querySelector('#active-main .thread-scroll-container');
+      window.fixture.append();
+      window.bottomGaps = [];
+      const recordGap = () => window.bottomGaps.push(scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop);
+      recordGap();
+      scroller.addEventListener('scroll', recordGap);
+    });
+    assert.equal(await page.locator('[data-chatgpt-search-message-ids="test-new-bottom-u-20"]').count(), 0);
+    await textIncludes(host.locator('header'), '71 次');
+    // A guard still following the old bubble would start seeking it again after 480 ms.
+    await page.waitForTimeout(900);
+    const gaps = await page.evaluate(() => window.bottomGaps);
+    assert.ok(gaps.every(gap => Math.abs(gap) <= 2), 'unexpected movement away from bottom: ' + gaps);
+  });
+  await test('同一会话切换分支时，新快照先到也不混入仍在页面上的旧后缀', async () => {
+    await go('/c/test-branch?count=6&virtual=0');
+    await textIncludes(status, '当前分支目录已完整加载');
+    const branch = conversation('test-branch', 6);
+    branch.current_node = 'obsolete';
+    branch.mapping.obsolete.message.id = 'replacement-id';
+    const endpoint = base + '/backend-api/conversation/test-branch?edited=1';
+    await page.route(endpoint, route => route.fulfill({ json: branch }), { times: 1 });
+    await page.evaluate(async url => { await (await fetch(url)).json(); }, endpoint);
+    const rowIds = () => host.locator('.row').evaluateAll(rows => rows.map(row => row.dataset.messageId));
+    await textIncludes(host.locator('header'), '2 次');
+    assert.equal(await page.locator('[data-chatgpt-search-message-ids="test-branch-u-5"]').count(), 1);
+    assert.deepEqual(await rowIds(), ['test-branch-u-0', 'replacement-id']);
+    await page.evaluate(() => window.fixture.replaceBranch());
+    // The DOM label differs from the snapshot, so this proves it was reconciled.
+    await textIncludes(host.locator('.row[data-message-id="replacement-id"]'), '002 ·');
+    assert.deepEqual(await rowIds(), ['test-branch-u-0', 'replacement-id']);
+    await textIncludes(status, '当前分支目录已完整加载');
+  });
   await test('旧版 DOM 与 XHR JSON 适配', async () => {
     await go('/c/test-old?count=30&old=1&xhr=1');
     await textIncludes(status, '完整加载');
@@ -154,7 +192,7 @@ try {
     await page.evaluate(() => window.fixture.scroll(15));
     await page.waitForTimeout(400);
     const initial = await page.evaluate(() => window.fixture.state.scrollTop);
-    await host.locator('.action').filter({ hasText: '加载完整目录' }).click();
+    await host.locator('.action').filter({ hasText: '滚动扫描' }).click();
     await textIncludes(status, '已完整扫描', 20_000);
     assert.match(await host.locator('header').textContent(), /32/);
     const restored = await page.evaluate(() => window.fixture.state.scrollTop);
@@ -162,13 +200,13 @@ try {
   });
   await test('无明确历史起点时不误报完整', async () => {
     await go('/c/test-unproven?count=8&data=0');
-    await host.locator('.action').filter({ hasText: '加载完整目录' }).click();
+    await host.locator('.action').filter({ hasText: '滚动扫描' }).click();
     await textIncludes(status, '无法确认历史起点', 10_000);
-    assert.ok(await host.locator('.action').filter({ hasText: '加载完整目录' }).isVisible());
+    assert.ok(await host.locator('.action').filter({ hasText: '滚动扫描' }).isVisible());
   });
   await test('扫描取消保留目录，主动滚轮终止定位', async () => {
     await go('/c/test-cancel?count=300&data=0');
-    await host.locator('.action').filter({ hasText: '加载完整目录' }).click();
+    await host.locator('.action').filter({ hasText: '滚动扫描' }).click();
     await host.locator('.action').filter({ hasText: /^取消$/ }).click();
     await textIncludes(status, '已取消');
     assert.ok(Number((await host.locator('header').textContent()).match(/\d+/)[0]) > 0);
@@ -183,7 +221,7 @@ try {
     await page.mouse.move(1420, 480); await open();
     await textIncludes(status, '已取消');
   });
-  await test('60 秒超时释放任务并提供重试', async () => {
+  await test('跳转等待五秒后释放任务并提供重试', async () => {
     await go('/c/test-timeout?count=300');
     await page.evaluate(() => window.fixture.removeAll());
     await page.clock.install();
@@ -192,10 +230,96 @@ try {
       root.querySelector('.list').scrollTop=149*38;
     });
     await host.locator('.row[data-message-id="test-timeout-u-149"]').click();
-    await page.clock.fastForward(60_100);
+    await page.clock.fastForward(5_100);
     await textIncludes(status, '超时');
     await host.locator('.action').filter({ hasText: '重试跳转' }).waitFor({ state: 'visible' });
     await page.clock.resume();
+  });
+  await test('按住第二条同名提问时刷新目录，松开后仍跳到该条', async () => {
+    await go('/c/test-duplicate?count=14');
+    await page.evaluate(() => { window.fixture.expandAnswer(13, 2200); window.fixture.scroll(11); });
+    const row = host.getByRole('button', { name: '第 14 次提问：继续讲解', exact: true }).and(host.locator('.row'));
+    await row.hover();
+    await page.mouse.down();
+    // A streaming answer changes between pointerdown and click.
+    await page.evaluate(() => document.querySelector('#active-main .assistant p').append('…'));
+    await page.waitForTimeout(250);
+    await page.mouse.up();
+    await row.and(host.locator('[aria-current="location"]')).waitFor({timeout: 3500});
+    const top = await page.locator('[data-chatgpt-search-message-ids="test-duplicate-u-13"]').evaluate(el => el.getBoundingClientRect().top - el.closest('.thread-scroll-container').getBoundingClientRect().top);
+    assert.ok(Math.abs(top - 84) < 3, 'land on the second duplicate');
+  });
+  await test('长回答在跳转后展开，仍分别对齐两条同名提问', async () => {
+    await go('/c/test-reflow?count=14');
+    await page.evaluate(() => { window.fixture.expandAnswer(13, 2200); window.fixture.scroll(11); });
+    await host.locator('.row[data-message-id="test-reflow-u-11"][aria-current="location"]').waitFor();
+    await page.evaluate(() => {
+      const scroller = document.querySelector('.thread-scroll-container');
+      scroller.addEventListener('scroll', () => setTimeout(() => window.fixture.expandAnswer(12, 4000), 250), {once:true});
+    });
+    await host.locator('.row[data-message-id="test-reflow-u-13"]').click();
+    await page.waitForFunction(() => document.querySelector('[data-chatgpt-search-message-ids="test-reflow-u-12"]')?.closest('.turn').offsetHeight > 4000);
+    await page.waitForFunction(() => {
+      const e = document.querySelector('[data-chatgpt-search-message-ids="test-reflow-u-13"]');
+      return e && Math.abs(e.getBoundingClientRect().top - e.closest('.thread-scroll-container').getBoundingClientRect().top - 84) < 3;
+    }, null, {timeout:3500});
+    await host.locator('.row[data-message-id="test-reflow-u-13"][aria-current="location"]').waitFor();
+    await jump('test-reflow-u-12');
+  });
+  await test('从第十条单击末条，跨多轮展开和气泡卸载仍对齐正确 ID', async () => {
+    await go('/c/test-remount?count=14');
+    await page.evaluate(() => window.fixture.expandAnswer(13, 2200));
+    await jump('test-remount-u-9');
+    await page.evaluate(() => {
+      const scroller = document.querySelector('.thread-scroll-container');
+      scroller.addEventListener('scroll', () => {
+        setTimeout(() => window.fixture.expandAnswer(11, 400), 250);
+        setTimeout(() => window.fixture.expandAnswer(12, 750), 750);
+        setTimeout(() => {
+          // Only the wrapper with the correct ID remains until the next render.
+          scroller.querySelector('[data-chatgpt-search-message-ids="test-remount-u-13"]')?.replaceChildren();
+        }, 900);
+        setTimeout(() => {
+          window.fixture.expandAnswer(12, 1600);
+          window.fixture.finishedReflow = true;
+        }, 1800);
+      }, { once: true });
+    });
+    const row = host.locator('.row[data-message-id="test-remount-u-13"]');
+    await row.click();
+    await page.waitForFunction(() => window.fixture.finishedReflow);
+    await textIncludes(status, '已定位', 5000);
+    assert.equal(await row.getAttribute('aria-current'), 'location');
+    const offset = await page.locator('[data-chatgpt-search-message-ids="test-remount-u-13"] .bubble')
+      .evaluate(el => el.getBoundingClientRect().top - el.closest('.thread-scroll-container').getBoundingClientRect().top);
+    assert.ok(Math.abs(offset - 84) <= 6, `final prompt offset: ${offset}`);
+    await jump('test-remount-u-12');
+    await jump('test-remount-u-13');
+  });
+  await test('末条继续讲解遇到反复回滚时停止纠正并释放页面', async () => {
+    await go('/c/test-loop?count=14');
+    await page.evaluate(() => { window.fixture.expandAnswer(13, 2200); window.fixture.scroll(11); });
+    await host.locator('.row[data-message-id="test-loop-u-11"][aria-current="location"]').waitFor();
+    await page.evaluate(() => {
+      const scroller = document.querySelector('.thread-scroll-container');
+      const start = scroller.scrollTop;
+      window.corrections = 0;
+      function counterScroll() {
+        if (Math.abs(scroller.scrollTop - start) < 2) return;
+        window.corrections++;
+        scroller.scrollTop = start;
+      }
+      scroller.addEventListener('scroll', counterScroll);
+      window.releaseHostScroll = () => scroller.removeEventListener('scroll', counterScroll);
+    });
+    await host.locator('.row[aria-label="第 14 次提问：继续讲解"]').click();
+    await textIncludes(status, '已停止自动滚动', 2500);
+    assert.equal(await page.evaluate(() => window.corrections), 2);
+    await page.evaluate(() => { window.releaseHostScroll(); window.fixture.scroll(7); });
+    const position = await page.evaluate(() => window.fixture.state.scrollTop);
+    await page.waitForTimeout(600);
+    assert.equal(await page.evaluate(() => window.fixture.state.scrollTop), position);
+    await jump('test-loop-u-13');
   });
   assert.deepEqual(errors, [], 'no browser exceptions');
   await writeFile('artifacts/e2e-results.json', JSON.stringify({ browser: await browser.version(), results, errors }, null, 2));
